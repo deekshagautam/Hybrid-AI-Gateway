@@ -1,0 +1,9 @@
+python - <<'PY'
+from importlib.metadata import version
+
+with open("requirements-dev.txt", "w") as f:
+    f.write("-r requirements.txt\n")
+    f.write(f"pytest=={version('pytest')}\n")
+
+print("requirements-dev.txt created")
+PY

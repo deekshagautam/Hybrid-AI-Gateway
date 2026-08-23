@@ -19,7 +19,9 @@ def _validate_model_result(
     Validate the response returned by a model.
     """
 
-    response = model_result.get("response")
+    response = model_result.get(
+        "response"
+    )
 
     return validate_response(
         response=response,
@@ -35,27 +37,24 @@ def _apply_recovered_response(
     Replace a recoverable response with its normalized form.
 
     Example:
-
-        ```json
-        {"name": "Alice"}
-        ```
-
-    becomes:
-
-        {"name": "Alice"}
+    Markdown-wrapped JSON becomes raw JSON.
 
     The original model output is preserved in raw_response.
     """
 
     updated_result = model_result.copy()
 
-    updated_result["raw_response"] = model_result.get(
-        "response"
+    updated_result["raw_response"] = (
+        model_result.get(
+            "response"
+        )
     )
 
-    updated_result["response"] = validation[
-        "normalized_response"
-    ]
+    updated_result["response"] = (
+        validation[
+            "normalized_response"
+        ]
+    )
 
     return updated_result
 
@@ -64,10 +63,16 @@ def _apply_recovered_response(
 # Core gateway execution
 # ---------------------------------------------------------
 
-def _process_request_core(prompt: str) -> dict:
+def _process_request_core(
+    prompt: str,
+    data_classification: str | None = None,
+) -> dict:
     """
     Analyze, route, execute, validate and, when permitted,
     fall back between local and cloud models.
+
+    Caller-declared data classification is passed to
+    the Privacy Guard.
 
     Privacy is always enforced before any cloud call.
     """
@@ -76,11 +81,38 @@ def _process_request_core(prompt: str) -> dict:
     # 1. Routing decision
     # -----------------------------------------------------
 
-    decision = route_request(prompt)
+    # Keep the one-argument call when no explicit
+    # classification is supplied. This also preserves
+    # compatibility with existing mocked tests.
 
-    initial_route = decision["route"]
-    task_type = decision["task"]["task_type"]
-    cloud_allowed = decision["privacy"]["cloud_allowed"]
+    if data_classification is None:
+
+        decision = route_request(
+            prompt
+        )
+
+    else:
+
+        decision = route_request(
+            prompt,
+            declared_level=data_classification,
+        )
+
+    initial_route = decision[
+        "route"
+    ]
+
+    task_type = decision[
+        "task"
+    ][
+        "task_type"
+    ]
+
+    cloud_allowed = decision[
+        "privacy"
+    ][
+        "cloud_allowed"
+    ]
 
     # -----------------------------------------------------
     # 2. Execute initially selected model
@@ -133,12 +165,13 @@ def _process_request_core(prompt: str) -> dict:
         }
 
     # -----------------------------------------------------
-    # 3. Handle model execution failure
+    # 3. Handle initial model execution failure
     # -----------------------------------------------------
 
     if not initial_result["success"]:
 
-        # LOCAL failed and cloud is allowed.
+        # Local failed and cloud is permitted.
+
         if (
             initial_route == "LOCAL"
             and cloud_allowed
@@ -172,6 +205,7 @@ def _process_request_core(prompt: str) -> dict:
             )
 
             # Cloud response passed validation.
+
             if cloud_validation["valid"]:
 
                 return {
@@ -186,6 +220,7 @@ def _process_request_core(prompt: str) -> dict:
                 }
 
             # Cloud returned recoverable JSON.
+
             if cloud_validation.get(
                 "recoverable_json"
             ):
@@ -222,8 +257,9 @@ def _process_request_core(prompt: str) -> dict:
                 ),
             }
 
-        # LOCAL failed but privacy forbids cloud,
-        # or CLOUD itself failed.
+        # Local failed but privacy forbids cloud,
+        # or the initially selected cloud model failed.
+
         return {
             "success": False,
             "initial_route": initial_route,
@@ -239,7 +275,7 @@ def _process_request_core(prompt: str) -> dict:
         }
 
     # -----------------------------------------------------
-    # 4. Validate initial response
+    # 4. Validate initial model response
     # -----------------------------------------------------
 
     initial_validation = (
@@ -250,7 +286,7 @@ def _process_request_core(prompt: str) -> dict:
     )
 
     # -----------------------------------------------------
-    # 5. Response passed validation
+    # 5. Initial response passed validation
     # -----------------------------------------------------
 
     if initial_validation["valid"]:
@@ -270,12 +306,9 @@ def _process_request_core(prompt: str) -> dict:
     # 6. Deterministically recoverable response
     #
     # Example:
+    # fenced JSON -> raw JSON
     #
-    # ```json
-    # {"name": "Alice"}
-    # ```
-    #
-    # No additional model call is needed.
+    # No second LLM call is necessary.
     # -----------------------------------------------------
 
     if initial_validation.get(
@@ -301,9 +334,10 @@ def _process_request_core(prompt: str) -> dict:
         }
 
     # -----------------------------------------------------
-    # 7. LOCAL response failed validation.
+    # 7. Local response failed validation.
     #
-    # Fall back to cloud ONLY when privacy allows it.
+    # Cloud fallback is permitted ONLY when
+    # privacy policy allows it.
     # -----------------------------------------------------
 
     if (
@@ -339,6 +373,7 @@ def _process_request_core(prompt: str) -> dict:
         )
 
         # Cloud response passed validation.
+
         if cloud_validation["valid"]:
 
             return {
@@ -352,7 +387,8 @@ def _process_request_core(prompt: str) -> dict:
                 "error": None,
             }
 
-        # Cloud response is recoverable.
+        # Cloud response is deterministically recoverable.
+
         if cloud_validation.get(
             "recoverable_json"
         ):
@@ -390,10 +426,10 @@ def _process_request_core(prompt: str) -> dict:
         }
 
     # -----------------------------------------------------
-    # 8. Validation failed and no cloud fallback is allowed.
+    # 8. Validation failed and cloud is forbidden.
     #
     # Confidential/restricted information is NEVER
-    # silently escalated to cloud.
+    # silently escalated to the cloud.
     # -----------------------------------------------------
 
     return {
@@ -415,7 +451,10 @@ def _process_request_core(prompt: str) -> dict:
 # Public gateway function + monitoring
 # ---------------------------------------------------------
 
-def process_request(prompt: str) -> dict:
+def process_request(
+    prompt: str,
+    data_classification: str | None = None,
+) -> dict:
     """
     Process one gateway request and automatically record
     privacy-safe operational metrics.
@@ -425,10 +464,12 @@ def process_request(prompt: str) -> dict:
     """
 
     result = _process_request_core(
-        prompt
+        prompt,
+        data_classification=data_classification,
     )
 
     try:
+
         record_metrics(
             result
         )
@@ -437,9 +478,13 @@ def process_request(prompt: str) -> dict:
         result["metrics_error"] = None
 
     except Exception as error:
-        # Observability must never break the gateway.
+
+        # Observability must never break inference.
+
         result["metrics_recorded"] = False
-        result["metrics_error"] = str(error)
+        result["metrics_error"] = str(
+            error
+        )
 
     return result
 
@@ -448,25 +493,48 @@ def process_request(prompt: str) -> dict:
 # Terminal output
 # ---------------------------------------------------------
 
-def print_result(result: dict) -> None:
+def print_result(
+    result: dict,
+) -> None:
     """
     Print a readable gateway result.
     """
 
-    print("\n" + "=" * 65)
-    print("HYBRID AI GATEWAY")
-    print("=" * 65)
+    print(
+        "\n" + "=" * 65
+    )
 
-    routing = result["routing"]
+    print(
+        "HYBRID AI GATEWAY"
+    )
+
+    print(
+        "=" * 65
+    )
+
+    routing = result[
+        "routing"
+    ]
+
+    privacy = routing[
+        "privacy"
+    ]
 
     print(
         "Privacy:",
-        routing["privacy"]["privacy_level"],
+        privacy["privacy_level"],
+    )
+
+    print(
+        "Declared classification:",
+        privacy.get(
+            "declared_level"
+        ),
     )
 
     print(
         "Cloud allowed:",
-        routing["privacy"]["cloud_allowed"],
+        privacy["cloud_allowed"],
     )
 
     print(
@@ -499,9 +567,14 @@ def print_result(result: dict) -> None:
     # Routing explanation
     # -----------------------------------------------------
 
-    print("\nRouting reasons:")
+    print(
+        "\nRouting reasons:"
+    )
 
-    for reason in routing["reasons"]:
+    for reason in routing[
+        "reasons"
+    ]:
+
         print(
             "-",
             reason,
@@ -517,7 +590,9 @@ def print_result(result: dict) -> None:
 
     if validation:
 
-        print("\nValidation:")
+        print(
+            "\nValidation:"
+        )
 
         print(
             "- Valid:",
@@ -534,7 +609,10 @@ def print_result(result: dict) -> None:
             validation["recoverable_json"],
         )
 
-        for reason in validation["reasons"]:
+        for reason in validation[
+            "reasons"
+        ]:
+
             print(
                 "-",
                 reason,
@@ -562,11 +640,15 @@ def print_result(result: dict) -> None:
 
         print(
             "Latency:",
-            model_result["total_time_seconds"],
+            model_result[
+                "total_time_seconds"
+            ],
             "seconds",
         )
 
-        print("\nResponse:")
+        print(
+            "\nResponse:"
+        )
 
         print(
             model_result["response"]
@@ -601,7 +683,9 @@ def print_result(result: dict) -> None:
         "error"
     ):
 
-        print("\nError:")
+        print(
+            "\nError:"
+        )
 
         print(
             result["error"]

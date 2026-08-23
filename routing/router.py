@@ -1,3 +1,4 @@
+from config.policy import load_routing_policy
 from routing.privacy import analyze_privacy
 from routing.task_classifier import classify_task
 from routing.complexity import estimate_complexity
@@ -7,185 +8,263 @@ ROUTE_LOCAL = "LOCAL"
 ROUTE_CLOUD = "CLOUD"
 
 
-def route_request(text: str) -> dict:
+def _build_decision(
+    route: str,
+    privacy: dict,
+    task: dict,
+    complexity: dict,
+    reasons: list[str],
+    policy_version: int,
+) -> dict:
     """
-    Decide whether a request should be handled
-    by the local model or the cloud model.
+    Build a consistent routing-decision response.
+    """
+
+    return {
+        "route": route,
+        "privacy": privacy,
+        "task": task,
+        "complexity": complexity,
+        "reasons": reasons,
+        "policy_version": policy_version,
+    }
+
+
+def route_request(
+    text: str,
+    declared_level: str | None = None,
+) -> dict:
+    """
+    Decide whether a request should be processed
+    locally or in the cloud.
 
     Routing priority:
 
-    1. Privacy
-    2. Task requirements
-    3. Complexity
-    4. Benchmark-informed model preference
+    1. Privacy hard gate
+    2. Special capability signals
+    3. Reasoning complexity
+    4. General complexity
+    5. Task-specific preference
+    6. Default route
 
-    Privacy is always the hard gate.
+    Routing preferences come from
+    config/routing_policy.yaml.
+
+    Privacy always overrides every other rule.
     """
 
     # -----------------------------------------------------
-    # Analyze request
+    # Load routing policy
     # -----------------------------------------------------
 
-    privacy = analyze_privacy(text)
+    policy = load_routing_policy()
+
+    # -----------------------------------------------------
+    # Analyze request locally
+    # -----------------------------------------------------
+
+    privacy = analyze_privacy(
+        text,
+        declared_level=declared_level,
+    )
+
     task = classify_task(text)
+
     complexity = estimate_complexity(text)
 
     task_type = task["task_type"]
-    complexity_score = complexity["complexity_score"]
-    complexity_signals = complexity["signals"]
 
-    reasons = []
+    complexity_score = complexity[
+        "complexity_score"
+    ]
+
+    complexity_signals = complexity[
+        "signals"
+    ]
 
     # -----------------------------------------------------
     # RULE 1:
-    # Privacy always overrides everything else.
+    # Privacy is the hard gate.
+    #
+    # No configurable routing preference may override it.
     # -----------------------------------------------------
 
     if not privacy["cloud_allowed"]:
 
-        reasons.extend(privacy["reasons"])
+        reasons = list(
+            privacy["reasons"]
+        )
 
         reasons.append(
             "Privacy policy requires local processing."
         )
 
-        return {
-            "route": ROUTE_LOCAL,
-            "privacy": privacy,
-            "task": task,
-            "complexity": complexity,
-            "reasons": reasons,
-        }
+        return _build_decision(
+            route=ROUTE_LOCAL,
+            privacy=privacy,
+            task=task,
+            complexity=complexity,
+            reasons=reasons,
+            policy_version=policy.version,
+        )
 
     # -----------------------------------------------------
     # RULE 2:
-    # Strict structured output currently favors cloud.
+    # Special capability signals.
     #
-    # Our benchmark showed much stronger raw JSON
-    # compliance from the cloud model.
+    # Example:
+    # multi_step_numeric_reasoning -> CLOUD
     # -----------------------------------------------------
 
-    if task_type == "STRUCTURED_OUTPUT":
+    for signal in complexity_signals:
 
-        reasons.append(
-            "Structured machine-readable output requested."
+        signal_rule = policy.signal_rules.get(
+            signal
         )
 
-        reasons.append(
-            "Cloud model preferred for strict output compliance."
-        )
+        if signal_rule:
 
-        return {
-            "route": ROUTE_CLOUD,
-            "privacy": privacy,
-            "task": task,
-            "complexity": complexity,
-            "reasons": reasons,
-        }
+            preferred_route = (
+                signal_rule.preferred_route
+            )
+
+            return _build_decision(
+                route=preferred_route,
+                privacy=privacy,
+                task=task,
+                complexity=complexity,
+                reasons=[
+                    (
+                        f"Routing signal "
+                        f"'{signal}' detected."
+                    ),
+                    (
+                        f"Policy prefers "
+                        f"{preferred_route} "
+                        f"for this signal."
+                    ),
+                ],
+                policy_version=policy.version,
+            )
 
     # -----------------------------------------------------
     # RULE 3:
-    # Multi-step numerical reasoning favors cloud.
-    #
-    # This was one of the main weaknesses found
-    # in the local-model benchmark.
-    # -----------------------------------------------------
-
-    if "multi_step_numeric_reasoning" in complexity_signals:
-
-        reasons.append(
-            "Multi-step numerical reasoning detected."
-        )
-
-        reasons.append(
-            "Cloud model preferred for higher reasoning reliability."
-        )
-
-        return {
-            "route": ROUTE_CLOUD,
-            "privacy": privacy,
-            "task": task,
-            "complexity": complexity,
-            "reasons": reasons,
-        }
-
-    # -----------------------------------------------------
-    # RULE 4:
-    # Medium/high-complexity reasoning favors cloud.
+    # Reasoning policy.
     # -----------------------------------------------------
 
     if (
         task_type == "REASONING"
-        and complexity_score >= 3
+        and complexity_score
+        >= policy.reasoning.cloud_min_complexity_score
     ):
 
-        reasons.append(
-            "Reasoning task with medium or high complexity detected."
+        preferred_route = (
+            policy.reasoning.preferred_route
         )
 
-        reasons.append(
-            "Cloud model preferred for complex reasoning."
+        return _build_decision(
+            route=preferred_route,
+            privacy=privacy,
+            task=task,
+            complexity=complexity,
+            reasons=[
+                (
+                    "Reasoning task reached the "
+                    "configured complexity threshold."
+                ),
+                (
+                    f"Policy prefers "
+                    f"{preferred_route} "
+                    f"for qualifying reasoning tasks."
+                ),
+            ],
+            policy_version=policy.version,
         )
 
-        return {
-            "route": ROUTE_CLOUD,
-            "privacy": privacy,
-            "task": task,
-            "complexity": complexity,
-            "reasons": reasons,
-        }
+    # -----------------------------------------------------
+    # RULE 4:
+    # General high-complexity policy.
+    # -----------------------------------------------------
+
+    if (
+        complexity_score
+        >= policy.complexity.cloud_min_score
+    ):
+
+        return _build_decision(
+            route=ROUTE_CLOUD,
+            privacy=privacy,
+            task=task,
+            complexity=complexity,
+            reasons=[
+                (
+                    "Request reached the configured "
+                    "high-complexity threshold."
+                ),
+                (
+                    "Cloud processing is permitted "
+                    "by privacy policy."
+                ),
+            ],
+            policy_version=policy.version,
+        )
 
     # -----------------------------------------------------
     # RULE 5:
-    # Very complex public requests favor cloud,
-    # regardless of broad task category.
+    # Task-specific policy.
     # -----------------------------------------------------
 
-    if complexity_score >= 4:
+    task_rule = policy.task_rules.get(
+        task_type
+    )
 
-        reasons.append(
-            "High request complexity detected."
+    if task_rule:
+
+        preferred_route = (
+            task_rule.preferred_route
         )
 
-        reasons.append(
-            "Cloud processing allowed and preferred."
+        return _build_decision(
+            route=preferred_route,
+            privacy=privacy,
+            task=task,
+            complexity=complexity,
+            reasons=[
+                (
+                    f"Task classified as "
+                    f"{task_type}."
+                ),
+                (
+                    f"Routing policy prefers "
+                    f"{preferred_route} "
+                    f"for this task type."
+                ),
+            ],
+            policy_version=policy.version,
         )
-
-        return {
-            "route": ROUTE_CLOUD,
-            "privacy": privacy,
-            "task": task,
-            "complexity": complexity,
-            "reasons": reasons,
-        }
 
     # -----------------------------------------------------
     # RULE 6:
-    # Default to local.
-    #
-    # Simple tasks are where our benchmark showed
-    # the small local model was often good enough.
+    # Default policy.
     # -----------------------------------------------------
 
-    reasons.append(
-        "No privacy restriction requires cloud processing."
+    return _build_decision(
+        route=policy.default_route,
+        privacy=privacy,
+        task=task,
+        complexity=complexity,
+        reasons=[
+            (
+                "No higher-priority routing rule "
+                "was triggered."
+            ),
+            (
+                f"Using configured default route: "
+                f"{policy.default_route}."
+            ),
+        ],
+        policy_version=policy.version,
     )
-
-    reasons.append(
-        "Task is within the local model's preferred capability range."
-    )
-
-    reasons.append(
-        "Local processing avoids unnecessary cloud usage."
-    )
-
-    return {
-        "route": ROUTE_LOCAL,
-        "privacy": privacy,
-        "task": task,
-        "complexity": complexity,
-        "reasons": reasons,
-    }
 
 
 # ---------------------------------------------------------
@@ -195,51 +274,68 @@ def route_request(text: str) -> dict:
 if __name__ == "__main__":
 
     examples = [
-        # Simple public request
-        "Explain what an API is.",
+        (
+            "Explain what an API is.",
+            None,
+        ),
 
-        # Simple extraction
-        "Extract the invoice number from this text.",
+        (
+            "Summarize this architecture document.",
+            "CONFIDENTIAL",
+        ),
 
-        # Structured output
-        "Return the customer details as valid JSON.",
+        (
+            "Return the names Alice and Bob as valid JSON.",
+            None,
+        ),
 
-        # Complex numerical reasoning
-        """
-        A store has 200 units.
-        First it sells 25 percent.
-        Then 30 new units arrive.
-        Finally one third of the current stock is shipped.
-        How many units remain?
-        """,
+        (
+            "Customer ID: CUST-9281. "
+            "Return the details as valid JSON.",
+            "PUBLIC",
+        ),
 
-        # Confidential request
-        """
-        Customer ID: CUST-9281.
-        Compare the available account options
-        and determine which one is best.
-        """,
-
-        # Restricted request
-        """
-        API key: gsk_exampleSecretKey123456
-
-        Analyze why this API call is failing.
-        """,
+        (
+            """
+            A store has 200 units.
+            First it sells 25 percent.
+            Then 30 new units arrive.
+            Finally one third of the current stock is shipped.
+            How many units remain?
+            """,
+            None,
+        ),
     ]
 
-    for request in examples:
+    for request, declared_level in examples:
 
-        result = route_request(request)
-
-        print("\n" + "=" * 60)
-
-        print("REQUEST:")
-        print(request.strip())
+        result = route_request(
+            request,
+            declared_level=declared_level,
+        )
 
         print(
-            "\nPRIVACY:",
+            "\n" + "=" * 60
+        )
+
+        print("REQUEST:")
+        print(
+            request.strip()
+        )
+
+        print(
+            "\nDECLARED:",
+            declared_level,
+        )
+
+        print(
+            "PRIVACY:",
             result["privacy"]["privacy_level"],
+        )
+
+        print(
+            "CLOUD ALLOWED:",
+            result["privacy"]["cloud_allowed"],
         )
 
         print(
@@ -258,7 +354,15 @@ if __name__ == "__main__":
             result["route"],
         )
 
+        print(
+            "POLICY VERSION:",
+            result["policy_version"],
+        )
+
         print("REASONS:")
 
         for reason in result["reasons"]:
-            print("-", reason)
+            print(
+                "-",
+                reason,
+            )

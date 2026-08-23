@@ -1,86 +1,247 @@
-import os
 import time
 
-from dotenv import load_dotenv
+import groq
 from groq import Groq
 
+from config.settings import get_settings
+
 
 # ---------------------------------------------------------
-# Configuration
+# Centralized configuration
 # ---------------------------------------------------------
 
-# override=True makes sure this project's .env value
-# is used even if an older GROQ_API_KEY exists in the shell.
-load_dotenv(override=True)
-
-MODEL_NAME = "openai/gpt-oss-120b"
+settings = get_settings()
 
 
-def generate_cloud(prompt: str) -> dict:
-    """
-    Send a prompt to GPT-OSS 120B through GroqCloud.
+MODEL_NAME = (
+    settings.cloud_model_name
+)
 
-    Only requests explicitly allowed by the privacy/router
-    policy should ever reach this function.
-    """
+CLOUD_TIMEOUT_SECONDS = (
+    settings.cloud_timeout_seconds
+)
 
-    api_key = os.getenv("GROQ_API_KEY")
+CLOUD_MAX_RETRIES = (
+    settings.cloud_max_retries
+)
 
-    if not api_key:
-        return {
-            "success": False,
-            "model": MODEL_NAME,
-            "execution": "CLOUD",
-            "response": None,
-            "error": "GROQ_API_KEY is not configured.",
-            "total_time_seconds": None,
-            "input_tokens": None,
-            "output_tokens": None,
-            "tokens_per_second": None,
-        }
+GROQ_API_KEY = (
+    settings.groq_api_key.get_secret_value()
+    if settings.groq_api_key
+    else None
+)
 
-    client = Groq(
-        api_key=api_key
+
+# ---------------------------------------------------------
+# Groq client
+# ---------------------------------------------------------
+
+# Create one reusable client for the application process.
+#
+# If no Groq key is configured, we keep the client as None
+# and generate_cloud() returns a controlled error instead
+# of crashing during import.
+
+cloud_client = (
+    Groq(
+        api_key=GROQ_API_KEY,
+        timeout=CLOUD_TIMEOUT_SECONDS,
+        max_retries=CLOUD_MAX_RETRIES,
     )
+    if GROQ_API_KEY
+    else None
+)
+
+
+# ---------------------------------------------------------
+# Safe error response
+# ---------------------------------------------------------
+
+def _error_result(
+    error_code: str,
+    error_message: str,
+) -> dict:
+    """
+    Build a predictable cloud-provider error response.
+
+    Raw Groq exceptions are intentionally not returned
+    because they may contain implementation details.
+    """
+
+    return {
+        "success": False,
+        "model": MODEL_NAME,
+        "execution": "CLOUD",
+        "response": None,
+        "error": error_message,
+        "error_code": error_code,
+        "total_time_seconds": None,
+        "input_tokens": None,
+        "output_tokens": None,
+        "tokens_per_second": None,
+    }
+
+
+# ---------------------------------------------------------
+# Cloud generation
+# ---------------------------------------------------------
+
+def generate_cloud(
+    prompt: str,
+) -> dict:
+    """
+    Generate a response using GPT-OSS 120B through Groq.
+
+    IMPORTANT:
+    This function itself does not make privacy decisions.
+
+    The gateway/router must verify that cloud processing
+    is permitted before calling generate_cloud().
+    """
+
+    # -----------------------------------------------------
+    # 1. Cloud configuration check
+    # -----------------------------------------------------
+
+    if cloud_client is None:
+
+        return _error_result(
+            error_code=(
+                "CLOUD_NOT_CONFIGURED"
+            ),
+            error_message=(
+                "Cloud model is not configured."
+            ),
+        )
 
     start_time = time.perf_counter()
 
+    # -----------------------------------------------------
+    # 2. Provider call
+    # -----------------------------------------------------
+
     try:
-        completion = client.chat.completions.create(
-            model=MODEL_NAME,
 
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt,
-                }
-            ],
+        completion = (
+            cloud_client
+            .chat
+            .completions
+            .create(
+                model=MODEL_NAME,
 
-            temperature=0,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": prompt,
+                    }
+                ],
 
-            max_completion_tokens=256,
+                temperature=0,
 
-            reasoning_effort="low",
+                max_completion_tokens=256,
 
-            reasoning_format="hidden",
+                reasoning_effort="low",
+
+                reasoning_format="hidden",
+            )
         )
 
-    except Exception as error:
-        return {
-            "success": False,
-            "model": MODEL_NAME,
-            "execution": "CLOUD",
-            "response": None,
-            "error": str(error),
-            "total_time_seconds": None,
-            "input_tokens": None,
-            "output_tokens": None,
-            "tokens_per_second": None,
-        }
+    # -----------------------------------------------------
+    # 3. Timeout
+    # -----------------------------------------------------
+
+    except groq.APITimeoutError:
+
+        return _error_result(
+            error_code="CLOUD_TIMEOUT",
+            error_message=(
+                "Cloud model request timed out."
+            ),
+        )
+
+    # -----------------------------------------------------
+    # 4. Network / provider unavailable
+    # -----------------------------------------------------
+
+    except groq.APIConnectionError:
+
+        return _error_result(
+            error_code=(
+                "CLOUD_UNAVAILABLE"
+            ),
+            error_message=(
+                "Cloud model service is unavailable."
+            ),
+        )
+
+    # -----------------------------------------------------
+    # 5. Rate limiting
+    # -----------------------------------------------------
+
+    except groq.RateLimitError:
+
+        return _error_result(
+            error_code=(
+                "CLOUD_RATE_LIMITED"
+            ),
+            error_message=(
+                "Cloud model rate limit reached."
+            ),
+        )
+
+    # -----------------------------------------------------
+    # 6. Authentication problem
+    # -----------------------------------------------------
+
+    except groq.AuthenticationError:
+
+        return _error_result(
+            error_code=(
+                "CLOUD_AUTH_ERROR"
+            ),
+            error_message=(
+                "Cloud model authentication failed."
+            ),
+        )
+
+    # -----------------------------------------------------
+    # 7. Other provider/API errors
+    # -----------------------------------------------------
+
+    except groq.APIStatusError:
+
+        return _error_result(
+            error_code=(
+                "CLOUD_PROVIDER_ERROR"
+            ),
+            error_message=(
+                "Cloud provider could not "
+                "process the request."
+            ),
+        )
+
+    # -----------------------------------------------------
+    # 8. Unexpected error
+    # -----------------------------------------------------
+
+    except Exception:
+
+        return _error_result(
+            error_code="CLOUD_ERROR",
+            error_message=(
+                "Unexpected cloud model failure."
+            ),
+        )
+
+    # -----------------------------------------------------
+    # 9. Successful response
+    # -----------------------------------------------------
 
     end_time = time.perf_counter()
 
-    total_time = end_time - start_time
+    total_time = (
+        end_time - start_time
+    )
 
     usage = completion.usage
 
@@ -96,6 +257,7 @@ def generate_cloud(prompt: str) -> dict:
         else 0
     )
 
+    # Groq may provide provider-side completion time.
     completion_time = (
         getattr(
             usage,
@@ -117,24 +279,37 @@ def generate_cloud(prompt: str) -> dict:
         .choices[0]
         .message
         .content
+        or ""
     )
 
     return {
         "success": True,
+
         "model": MODEL_NAME,
+
         "execution": "CLOUD",
-        "response": response_text.strip(),
+
+        "response": (
+            response_text.strip()
+        ),
+
+        "error": None,
+
+        "error_code": None,
+
         "total_time_seconds": round(
             total_time,
             4,
         ),
+
         "input_tokens": input_tokens,
+
         "output_tokens": output_tokens,
+
         "tokens_per_second": round(
             tokens_per_second,
             2,
         ),
-        "error": None,
     }
 
 
@@ -144,16 +319,17 @@ def generate_cloud(prompt: str) -> dict:
 
 if __name__ == "__main__":
 
-    test_prompt = (
+    result = generate_cloud(
         "Explain what an API is in one short sentence."
     )
 
-    result = generate_cloud(
-        test_prompt
+    print(
+        "\nCLOUD MODEL RESULT"
     )
 
-    print("\nCLOUD MODEL RESULT")
-    print("=" * 60)
+    print(
+        "=" * 60
+    )
 
     print(
         "Success:",
@@ -197,8 +373,12 @@ if __name__ == "__main__":
         "tokens/sec",
     )
 
-    if result["error"]:
-        print(
-            "Error:",
-            result["error"],
-        )
+    print(
+        "Error code:",
+        result["error_code"],
+    )
+
+    print(
+        "Error:",
+        result["error"],
+    )
