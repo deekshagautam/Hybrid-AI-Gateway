@@ -1,18 +1,25 @@
-import httpx
+from types import SimpleNamespace
+
 import groq
+import httpx
 
 import app
-import models.local
 import models.cloud
+import models.local
 
 
-def test_local_timeout_returns_safe_error(monkeypatch):
+def test_local_timeout_returns_safe_error(
+    monkeypatch,
+):
     """
     A local timeout should return a clean gateway error
     without exposing raw exception details.
     """
 
-    def raise_timeout(*args, **kwargs):
+    def raise_timeout(
+        *args,
+        **kwargs,
+    ):
         raise httpx.ReadTimeout(
             "sensitive internal timeout detail"
         )
@@ -28,8 +35,16 @@ def test_local_timeout_returns_safe_error(monkeypatch):
     )
 
     assert result["success"] is False
-    assert result["error_code"] == "LOCAL_TIMEOUT"
-    assert result["error"] == "Local model request timed out."
+
+    assert (
+        result["error_code"]
+        == "LOCAL_TIMEOUT"
+    )
+
+    assert (
+        result["error"]
+        == "Local model request timed out."
+    )
 
     assert (
         "sensitive internal timeout detail"
@@ -37,13 +52,18 @@ def test_local_timeout_returns_safe_error(monkeypatch):
     )
 
 
-def test_local_unavailable_returns_safe_error(monkeypatch):
+def test_local_unavailable_returns_safe_error(
+    monkeypatch,
+):
     """
-    Ollama being unavailable should produce a predictable
-    failure instead of exposing a traceback.
+    Ollama being unavailable should produce a
+    predictable failure instead of exposing a traceback.
     """
 
-    def raise_connection_error(*args, **kwargs):
+    def raise_connection_error(
+        *args,
+        **kwargs,
+    ):
         raise ConnectionError(
             "internal connection information"
         )
@@ -59,16 +79,26 @@ def test_local_unavailable_returns_safe_error(monkeypatch):
     )
 
     assert result["success"] is False
-    assert result["error_code"] == "LOCAL_UNAVAILABLE"
+
+    assert (
+        result["error_code"]
+        == "LOCAL_UNAVAILABLE"
+    )
+
     assert (
         result["error"]
         == "Local model service is unavailable."
     )
 
 
-def test_cloud_timeout_returns_safe_error(monkeypatch):
+def test_cloud_timeout_returns_safe_error(
+    monkeypatch,
+):
     """
     A Groq timeout should become CLOUD_TIMEOUT.
+
+    The test uses a fake Groq client so it does not
+    require a real GROQ_API_KEY.
     """
 
     request = httpx.Request(
@@ -76,15 +106,26 @@ def test_cloud_timeout_returns_safe_error(monkeypatch):
         "https://api.groq.com/test",
     )
 
-    def raise_timeout(*args, **kwargs):
+    def raise_timeout(
+        *args,
+        **kwargs,
+    ):
         raise groq.APITimeoutError(
             request
         )
 
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=raise_timeout,
+            )
+        )
+    )
+
     monkeypatch.setattr(
-        models.cloud.cloud_client.chat.completions,
-        "create",
-        raise_timeout,
+        models.cloud,
+        "cloud_client",
+        fake_client,
     )
 
     result = models.cloud.generate_cloud(
@@ -92,8 +133,16 @@ def test_cloud_timeout_returns_safe_error(monkeypatch):
     )
 
     assert result["success"] is False
-    assert result["error_code"] == "CLOUD_TIMEOUT"
-    assert result["error"] == "Cloud model request timed out."
+
+    assert (
+        result["error_code"]
+        == "CLOUD_TIMEOUT"
+    )
+
+    assert (
+        result["error"]
+        == "Cloud model request timed out."
+    )
 
 
 def test_cloud_connection_failure_returns_safe_error(
@@ -102,6 +151,9 @@ def test_cloud_connection_failure_returns_safe_error(
     """
     Cloud network failures should not expose provider
     exception details.
+
+    The test uses a fake Groq client so no real
+    cloud credentials are required.
     """
 
     request = httpx.Request(
@@ -109,16 +161,27 @@ def test_cloud_connection_failure_returns_safe_error(
         "https://api.groq.com/test",
     )
 
-    def raise_connection_error(*args, **kwargs):
+    def raise_connection_error(
+        *args,
+        **kwargs,
+    ):
         raise groq.APIConnectionError(
             message="private network detail",
             request=request,
         )
 
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=raise_connection_error,
+            )
+        )
+    )
+
     monkeypatch.setattr(
-        models.cloud.cloud_client.chat.completions,
-        "create",
-        raise_connection_error,
+        models.cloud,
+        "cloud_client",
+        fake_client,
     )
 
     result = models.cloud.generate_cloud(
@@ -126,7 +189,11 @@ def test_cloud_connection_failure_returns_safe_error(
     )
 
     assert result["success"] is False
-    assert result["error_code"] == "CLOUD_UNAVAILABLE"
+
+    assert (
+        result["error_code"]
+        == "CLOUD_UNAVAILABLE"
+    )
 
     assert (
         result["error"]
@@ -143,20 +210,26 @@ def test_confidential_local_timeout_never_calls_cloud(
     monkeypatch,
 ):
     """
-    Most important security test:
+    Security test:
 
     If a confidential request is forced local and the
     local model times out, the gateway must fail safely.
-    It must NEVER send the request to cloud.
+
+    It must never send the request to cloud.
     """
 
-    def fake_local_timeout(prompt: str) -> dict:
+    def fake_local_timeout(
+        prompt: str,
+    ) -> dict:
+
         return {
             "success": False,
             "model": "gemma3:4b",
             "execution": "LOCAL",
             "response": None,
-            "error": "Local model request timed out.",
+            "error": (
+                "Local model request timed out."
+            ),
             "error_code": "LOCAL_TIMEOUT",
             "total_time_seconds": None,
             "input_tokens": None,
@@ -164,7 +237,9 @@ def test_confidential_local_timeout_never_calls_cloud(
             "tokens_per_second": None,
         }
 
-    def cloud_must_not_be_called(prompt: str):
+    def cloud_must_not_be_called(
+        prompt: str,
+    ):
         raise AssertionError(
             "SECURITY FAILURE: confidential request "
             "was sent to cloud after local timeout."
@@ -190,20 +265,47 @@ def test_confidential_local_timeout_never_calls_cloud(
     assert result["success"] is False
 
     assert (
-        result["routing"]["privacy"]["privacy_level"]
+        result[
+            "routing"
+        ][
+            "privacy"
+        ][
+            "privacy_level"
+        ]
         == "CONFIDENTIAL"
     )
 
     assert (
-        result["routing"]["privacy"]["cloud_allowed"]
+        result[
+            "routing"
+        ][
+            "privacy"
+        ][
+            "cloud_allowed"
+        ]
         is False
     )
 
-    assert result["initial_route"] == "LOCAL"
-    assert result["final_route"] == "LOCAL"
-    assert result["fallback_used"] is False
+    assert (
+        result["initial_route"]
+        == "LOCAL"
+    )
 
     assert (
-        result["model_result"]["error_code"]
+        result["final_route"]
+        == "LOCAL"
+    )
+
+    assert (
+        result["fallback_used"]
+        is False
+    )
+
+    assert (
+        result[
+            "model_result"
+        ][
+            "error_code"
+        ]
         == "LOCAL_TIMEOUT"
-    ) 
+    )
